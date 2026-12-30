@@ -1,0 +1,11 @@
+dataset: mvtec
+checkpoint: facebook/dinov2-with-registers-giant
+revision: 8d0d49f77fb8b5dd78842496ff14afe7dd4d85cb
+image_res: 672
+layers: [-12, -13, -14, -15, -16, -17, -18]
+aggregation: mean
+batch_size: 1
+aug_count: 30
+pca_ev: 0.99
+vis_count: 3
+device: auto

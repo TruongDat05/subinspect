@@ -1,0 +1,189 @@
+% SubInspect | Preprint draft. Compile with tectonic SubInspect.tex
+% Bibliography embedded below. The only external input is figures/Figure_1.pdf.
+\documentclass[11pt,a4paper]{article}
+\usepackage{amsmath,amssymb,graphicx,geometry,hyperref,booktabs}
+\geometry{margin=23mm}
+\hypersetup{hidelinks,pdftitle={SubInspect: Comparing Handcrafted and Pretrained Features for Few-Shot Industrial Anomaly Detection},pdfauthor={Dat Q.Truong, Dong Anh Vinh and Hoang LD}}
+\setlength{\parindent}{0pt}\setlength{\parskip}{3pt}
+\raggedbottom\emergencystretch=2em\clubpenalty=10000\widowpenalty=10000
+\begin{document}
+\begin{center}{\LARGE\bfseries SubInspect: Comparing Handcrafted and Pretrained\\ Features for Few-Shot Industrial Anomaly Detection\par}\medskip
+{\large Dat Q.Truong, Dong Anh Vinh and Hoang LD}\\[4pt]
+\small \href{https://github.com/TruongDat05/subinspect}{Code: github.com/TruongDat05/subinspect} \quad$\cdot$\quad \href{https://www.mvtec.com/research-teaching/datasets/mvtec-ad}{MVTec AD} \quad$\cdot$\quad \href{https://github.com/stepanje/MPDD}{MPDD}\end{center}
+\begin{abstract}
+A production line may have only a few accepted parts available when visual inspection begins. We study how the choice of local representation affects defect detection and localization under this constraint. SubInspect fits principal component analysis (PCA) to local descriptors from normal reference images and scores each test descriptor by its squared distance from the fitted affine subspace. Following SubspaceAD, one branch extracts patch tokens from a frozen DINOv2 transformer. We specify a second branch that describes overlapping windows with histograms of oriented gradients (HOG). The evaluation pairs the two branches on identical reference images and rotations at one, two and four shots. It covers the objects and textures of MVTec AD and extends the comparison to metal parts in MPDD. The protocol separates image ranking from spatial localization so that a change in one can be examined independently of the other.\par
+\end{abstract}
+{\small\textbf{Keywords} Industrial inspection, few-shot anomaly detection, defect localization, principal component analysis, DINOv2, local HOG\par}
+\section{Introduction}
+A scratch across a machined edge may occupy only a small fraction of an image. An inspection system must flag the part, while an operator needs to see which edge triggered the alert. A high image score alone leaves open whether the detector responded to the scratch, a reflection or a change in the background.\par
+Collecting representative defects takes time when failures are rare and their appearance varies. Even accepted parts may be scarce when a new product enters production. Each available image nevertheless contains many examples of local surfaces and boundaries. SubspaceAD \cite{subspace} pools patch descriptors from these images and models their variation with PCA. A patch receives a high score when its descriptor lies far from the fitted subspace.\par
+The descriptor determines which changes affect that distance. A scratch can introduce a new edge direction in an otherwise uniform surface. A displaced component, in contrast, can preserve its local edge pattern while changing its relation to neighboring parts. These cases motivate a comparison between a descriptor built from local gradients and a transformer token that incorporates surrounding context.\par
+SubInspect retains the normality model of SubspaceAD and pairs its DINOv2 branch with a proposed local HOG baseline. We ask how the representation affects image ranking and defect coverage, how sensitive each branch is to the number and identity of reference images, and whether the relative ordering varies by category. MPDD adds metal parts photographed under variable conditions \cite{mpdd}, where changes in the scene can alter the gradients even on an acceptable part.\par
+\section{Related Work and Background}
+Industrial anomaly detectors differ in what they retain from normal images. PatchCore \cite{patch} stores a representative subset of nominal patch features and compares test patches with nearby exemplars. SubspaceAD \cite{subspace} summarizes the reference descriptors by a mean and a set of principal directions. These models answer different questions. A point can lie close to a fitted plane even when it is far from every reference point on that plane. Classical PCA residual analysis \cite{pca} provides the statistical basis for examining variation outside the retained directions.\par
+DINOv2 learns visual representations through self-supervision on a large image collection \cite{dino}. SubspaceAD adapts these representations to few-shot inspection by fitting a category-specific subspace while keeping the encoder fixed \cite{subspace}. In this setting, training-free refers to the absence of task-specific neural optimization. The encoder has already undergone pretraining, and the reference images still determine the PCA model.\par
+Dalal and Triggs \cite{hog} developed HOG for human detection. Their descriptor pools gradient votes in spatial cells and normalizes groups of cells to reduce sensitivity to local contrast. We use that principle to define a separate descriptor at each inspection window. The window geometry, PCA fit and conversion of window residuals to pixel scores form the SubInspect baseline.\par
+\section{Problem Formulation}
+For dataset $D$ and product or texture category $c$, let $\mathcal T_{D,c}$ contain the normal training images. A seed $a$ selects a support set $\mathcal S_{D,c,k,a}\subseteq\mathcal T_{D,c}$ of $k\in\{1,2,4\}$ distinct images. The held-out set contains triples $(I,y,Y)$, where $y\in\{0,1\}$ indicates a defective image and $Y$ is its binary defect mask. Normal images have an all-zero mask. Labels and masks enter only the evaluation.\par
+For branch $b\in\{\mathrm{DINO},\mathrm{HOG}\}$, the extractor $F_b(I)$ returns an $h_b\times w_b$ grid of vectors in $\mathbb R^{d_b}$. We fit one mean $\mu_b$ and basis $C_b$ across all support positions for each $(D,c,k,a,b)$. Spatial indices determine where test scores appear on the map. They do not index separate PCA models. Each MPDD fit uses only references from its own MPDD category. No basis or mean transfers across categories or datasets.\par
+For each test image the detector returns a score map $A_b(I)$ on a common $672\times672$ grid and a scalar $S_b(I)$ for ranking images within the category. Larger values indicate greater departure from the reference subspace.\par
+\section{Methodology}
+\subsection{Paired feature extraction}
+As shown in Figure 1, both branches receive the same support views and unaugmented test images. Each branch projects its own descriptors onto its own fitted subspace. Only the rules for fitting, scoring and evaluation are shared. We compare predictions without concatenating descriptors or combining scores.\par
+\begin{figure}[!ht]\centering\includegraphics[width=\linewidth]{figures/Figure_1.pdf}\par
+\caption{Solid arrows trace fitting on normal views. Dashed arrows trace inference on a test image. The line in each projection sketch denotes the fitted subspace, and the segment to the off-line point denotes the residual. The grids are schematic. Transistor uses unrotated support only.}\end{figure}
+\subsection{Support sampling and augmentation}
+For each seed we shuffle sorted normal training identifiers without replacement and take the first $k$. Reusing the permutation nests the smaller support sets inside the larger ones. Following the few-shot design of SubspaceAD \cite{subspace}, we retain each original and draw 30 additional rotation angles uniformly from $0^\circ$ to $345^\circ$. The orientation-sensitive MVTec transistor category uses only originals. Thus $31k$ views ordinarily describe just $k$ observed products. Rotations and adjacent descriptors are correlated observations.\par
+We record the ordered identifiers, seed, data fingerprints and angles in a manifest shared across branches. Rotation about the image center precedes resizing and uses nearest-neighbor sampling, black fill and a fixed canvas. Both branches resize RGB images directly to $672\times672$ by bicubic interpolation without cropping. Black corners introduced by rotation remain in the fit. Test images undergo resizing alone before branch-specific preprocessing.\par
+\subsection{Frozen DINOv2 patch descriptors}
+We use {\small\texttt{facebook/dinov2-with-registers-giant}} in evaluation mode with frozen weights. We scale RGB values to $[0,1]$, subtract channel means $(0.485,0.456,0.406)$ and divide by $(0.229,0.224,0.225)$ componentwise. Inference uses float32. A patch width of 14 pixels gives $48\times48$ spatial tokens. We discard the leading class token and four register tokens from each selected state.\par
+The released few-shot script indexes {\small\texttt{hidden\_states}} at $-12,-13,-14,-15,-16,-17,-18$. With the embedding at position zero and 40 block outputs, these indices select tuple positions 29 through 23, or blocks 28 through 22 under zero-based block numbering. This convention reconciles the script with the layer range 22 to 28 in \cite{subspace}. We use the script indices as the operational definition.\par
+Let $H_j(p)$ denote the unpooled patch vector at position $p$ in tuple entry $j$. The descriptor is
+\begin{equation}
+x_p=\frac{1}{7}\sum_{j=23}^{29} H_j(p)\in\mathbb R^{1536}.
+\end{equation}
+Averaging across depth preserves spatial correspondence and descriptor width while allowing several levels of context to influence the residual. Self-attention lets each token depend on content outside its initial patch. We apply no further vector normalization.\par
+\subsection{Local gradient descriptors}
+For the proposed HOG branch, we use the resized RGB values in $[0,1]$ before transformer normalization. We define grayscale intensity as $L=0.299R+0.587G+0.114B$. On the full image we compute centered differences $g_x(u,v)=L(u+1,v)-L(u-1,v)$ and analogously $g_y$ along rows, with $u$ increasing rightward and $v$ downward. We replicate the nearest boundary pixel outside the image. Computing derivatives once gives a pixel the same vote in every window that contains it.
+\begin{equation}
+m=\sqrt{g_x^2+g_y^2},\qquad
+\theta=\operatorname{atan2}(g_y,g_x)\bmod\pi .
+\end{equation}
+Each pixel contributes magnitude $m$ to its own $8\times8$ cell. We split the vote linearly between the two neighboring bin centers $j\pi/9$ for $j=0,\ldots,8$, wrapping at $\pi$. A zero gradient contributes nothing. Unsigned angles identify opposite contrast polarities. Summing within a cell preserves the distribution of edge directions while discarding exact positions inside that cell.\par
+A $32\times32$ window contains $4\times4$ cells. Sliding a $2\times2$ block by one cell gives nine blocks, each with a concatenated histogram $v\in\mathbb R^{36}$. For L2-Hys normalization we define
+\begin{equation}
+N(v)=\frac{v}{\sqrt{v^\top v+\epsilon^2}},\qquad
+B(v)=N\big(\min\{N(v),0.2\}\big),\qquad \epsilon=10^{-5}.
+\end{equation}
+The minimum acts componentwise. The first normalization reduces the effect of a common contrast gain, clipping limits dominant edges, and the second normalization restores the block scale. Concatenating blocks and their constituent cells in row-major order, with bins in increasing angular order, yields $3\cdot3\cdot4\cdot9=324$ entries per window. There is no whole-window renormalization.\par
+Window origins are $(16i,16j)$ for $i,j=0,\ldots,40$. The last window in either direction starts at 640 and ends at pixel 671 inclusive. All $41^2=1681$ windows are complete and require no padding. This representation retains local edge layout but loses purely chromatic differences of equal luminance. Its spatial context is restricted to the window and the derivative stencil.\par
+\subsection{PCA model of normal variation}
+For one fit, suppress the branch index and stack the $n$ normal descriptors as rows $x_i^\top$ of $X\in\mathbb R^{n\times d}$. Each position in each view contributes one row. We cache the extracted batches and replay those exact rows for the second pass, so both statistics describe the same views.
+\begin{equation}
+\mu=\frac{1}{n}\sum_{i=1}^n x_i,\qquad
+\Sigma=\frac{1}{n-1}\sum_{i=1}^n(x_i-\mu)(x_i-\mu)^\top .
+\end{equation}
+We compute these statistics and the symmetric eigendecomposition in double precision. Let $\Sigma c_i=\lambda_i c_i$ with orthonormal eigenvectors and $\lambda_1\geq\cdots\geq\lambda_d\geq0$. For positive total variance we set
+\begin{equation}
+r=\min\left\{q\in\{1,\ldots,d\}:\frac{\sum_{i=1}^q\lambda_i}{\sum_{i=1}^d\lambda_i}\geq0.99\right\},\qquad C=[c_1,\ldots,c_r].
+\end{equation}
+We cast the mean and basis to the descriptor precision for scoring. A constant descriptor matrix makes the ratio undefined and invalidates the fit. The 99\% criterion \cite{subspace} measures retained sample variance. It carries no interpretation as detection accuracy, class probability or a decision threshold. Each branch selects its own rank $r$ independently of the support count $k$. We neither whiten descriptors nor standardize their coordinates before PCA.\par
+\subsection{Residual scoring and localization}
+For a test descriptor $x$, the orthogonal projection onto the affine subspace and its squared reconstruction error are
+\begin{equation}
+x_{\mathrm{recon}}=\mu+CC^\top(x-\mu),\qquad
+s(x)=\|x-x_{\mathrm{recon}}\|_2^2=\sum_{i=r+1}^{d}\big[c_i^\top(x-\mu)\big]^2 .
+\end{equation}
+The last equality follows from orthonormality. Reconstruction takes place in feature space \cite{subspace,pca}. A change along a retained direction leaves the residual unchanged, even if its magnitude is unusual. A defect is therefore detectable by this score only to the extent that it changes discarded coordinates.\par
+We bilinearly resize the DINOv2 score grid to $672\times672$. For HOG, let $\mathcal W(p)$ be the set of windows covering pixel $p$ and $x_W$ the descriptor of window $W$. Before smoothing, the HOG map is
+\begin{equation}
+M_{\mathrm{HOG}}(p)=\frac{1}{|\mathcal W(p)|}\sum_{W\in\mathcal W(p)}s(x_W).
+\end{equation}
+Each window contributes uniformly over its footprint. Dividing by the actual coverage count gives the boundary pixels the same total weight as interior pixels. The count is one, two or four. We store dense scores in float32 and apply the same OpenCV Gaussian filter with a $3\times3$ kernel, $\sigma=4$ pixels and default reflected borders to each dense map to obtain $A_b$.\par
+SubspaceAD describes percentile pooling on patch scores and localization at original resolution \cite[Sec.~3.4]{subspace}. We follow the released {\small\texttt{mtop1p}} implementation for both branches. It pools after resizing and smoothing at the configured resolution. If $A_{(j)}$ is the $j$-th largest final pixel score, then
+\begin{equation}
+S_b(I)=\frac{1}{m_*}\sum_{j=1}^{m_*}A_{(j)},\qquad
+m_*=\max(1,\lfloor0.01\cdot672^2\rfloor)=4515 .
+\end{equation}
+The fixed count avoids expanding the tail when values tie. Pooling after smoothing can change which locations enter the tail. Neither the residual nor its min-max display transform is a calibrated probability.\par
+\subsection{Algorithms}
+\textbf{Algorithm 1. Fit one branch for one category and seed}\par\nopagebreak
+\begin{minipage}{\linewidth}\small\begin{verbatim}
+Fit(branch, manifest):
+    rows = empty replayable store
+    for image, angle in manifest.views_including_originals:
+        view = rotate_if_requested_then_resize(image, angle)
+        grid = extract(branch, view)          # Section 4.3 or 4.4
+        append every spatial vector of grid to rows
+    mu = mean(rows)
+    cov = sample_covariance(replay(rows), mu)
+    C = leading_orthonormal_basis(cov, variance_fraction=0.99)
+    return (branch, mu, C)
+\end{verbatim}\end{minipage}\par
+\medskip\textbf{Algorithm 2. Score one held-out image}\par\nopagebreak
+\begin{minipage}{\linewidth}\small\begin{verbatim}
+Predict(image, branch, mu, C):
+    grid = extract(branch, resize(image))
+    cast mu and C to the descriptor precision
+    for position p, vector x in grid:
+        z = x - mu
+        reconstruction = mu + C @ (transpose(C) @ z)
+        scores[p] = squared_norm(x - reconstruction)
+    if branch is DINO: M = bilinear_resize(scores, 672, 672)
+    if branch is HOG:  M = coverage_mean(scores, window=32, stride=16)
+    A = gaussian_filter_3x3(M, sigma=4)
+    return A, mean(largest(A, 4515))
+\end{verbatim}\end{minipage}\par
+\section{Datasets and Evaluation Protocol}
+\subsection{Public benchmarks}
+We use the original MVTec AD \cite{mvtec} and MPDD \cite{mpdd} with their published partitions and pixel annotations. MVTec AD covers ten object and five texture categories. MPDD adds six metal-part categories with variation in camera position, lighting and background. Its authors call the held-out partition validation. We reserve that entire partition for evaluation. The SubspaceAD few-shot study covers MVTec AD and VisA \cite{subspace}. SubInspect retains MVTec AD and extends the evaluation to MPDD.\par
+\begin{table}[!ht]\centering\small\caption{Published image counts \cite{mvtec,stats}. All training images are normal. Evaluation includes both normal and defective images.}\medskip\begin{tabular}{lrrrrrr}\toprule
+ Dataset & Categories & Train & Normal eval. & Defective eval. & Eval. total & Total \\
+\midrule
+ MVTec AD & 15 & 3,629 & 467 & 1,258 & 1,725 & 5,354 \\
+ MPDD & 6 & 888 & 176 & 282 & 458 & 1,346 \\\bottomrule\end{tabular}\end{table}
+\subsection{Paired runs}
+We specify five seeds $\{42,43,44,45,46\}$ for every category and shot count. Both methods use the same manifest per setting, the same test images and the same evaluator. Unselected training images remain unused. We fix the configuration before evaluation and use no test labels for fitting, hyperparameter selection or operating-point selection. The comparison evaluates two representations under a common scoring rule. Pretraining, color information, spatial context, descriptor width and grid density differ between them, so a difference cannot be attributed to pretraining alone.\par
+\subsection{Detection and localization metrics}
+Image AUROC measures the probability that a randomly chosen defective image outranks a normal one, with half credit for ties. For image AUPR we use the average precision (AP) convention of {\small\texttt{average\_precision\_score}}. With precision $P_j$ and increasing recall $R_j$ at successive score cutoffs, $\mathrm{AP}=\sum_j (R_j-R_{j-1})P_j$ with $R_0=0$. This weights precision by recall increments without trapezoidal interpolation.\par
+We resize binary masks to $672\times672$ with nearest-neighbor interpolation in PIL. Pixel AUROC applies the same ranking criterion to defective and background pixels pooled across all test images within a category. Large defects contribute more positive pixels. Area under the per-region overlap curve (AU-PRO) instead gives each connected defect equal weight.\par
+Let $\mathcal R$ collect the 8-connected foreground components found separately in each mask. At threshold $t$, let $B_t$ contain pixels with $A_b(p)\geq t$, retaining image identity, and let $\mathcal N$ collect all negative pixels. We compute
+\begin{equation}
+\mathrm{PRO}(t)=\frac{1}{|\mathcal R|}\sum_{R\in\mathcal R}\frac{|R\cap B_t|}{|R|},\qquad
+\mathrm{FPR}(t)=\frac{|\mathcal N\cap B_t|}{|\mathcal N|}.
+\end{equation}
+For $j=1,\ldots,300$, set $f_j=0.3j/300$. The threshold is the ascending negative score at zero-based index $\lfloor(1-f_j)(|\mathcal N|-1)\rfloor$. We stably sort by realized FPR, prepend $(0,0)$ and linearly interpolate at 0.3 if crossed, extending the final value horizontally if needed. AU-PRO is the trapezoidal area up to 0.3 divided by 0.3. These cutoffs trace the evaluation curve only. All four metrics use raw scores. Per-image min-max scaling is reserved for visualization because it can change rankings across images.\par
+\subsection{Aggregation}
+For each branch, dataset and $k$, we retain category metrics for each seed and compute the unweighted category mean $m_a$ within seed $a$. We report $\bar m=\sum_a m_a/5$ and sample standard deviation $\sqrt{\sum_a(m_a-\bar m)^2/4}$ as mean $\pm$ standard deviation. The aggregate report expresses means as percentages and deviations in percentage points. The spread measures sensitivity to support sampling and rotations on a fixed test set. We keep the datasets separate and require all category and seed pairs for a complete summary.\par
+\clearpage
+\section{Conclusion}
+SubInspect asks how much the choice of descriptor matters when only a few normal products are available. A shared PCA residual gives local gradient histograms and pretrained patch tokens the same geometric scoring rule. Paired evaluation on MVTec AD and MPDD will test whether their relative ranking changes with support size or product category, and whether the branch that ranks defective images higher also covers individual defects more accurately.\par
+\small\begin{thebibliography}{8}
+\bibitem{subspace} C. Lendering, E. Akdag and E. Bondarev. \href{https://arxiv.org/abs/2602.23013v3}{SubspaceAD: Training-Free Few-Shot Anomaly Detection via Subspace Modeling}. arXiv:2602.23013v3, 2026.\par
+\bibitem{mpdd} S. Jezek, M. Jonak, R. Burget, P. Dvorak and M. Skotak. \href{https://doi.org/10.1109/ICUMT54235.2021.9631567}{Deep learning-based defect detection of metal parts: evaluating current methods in complex conditions}. ICUMT, 2021.\par
+\bibitem{patch} K. Roth, L. Pemula, J. Zepeda, B. Sch\"olkopf, T. Brox and P. Gehler. \href{https://doi.org/10.1109/CVPR52688.2022.01392}{Towards Total Recall in Industrial Anomaly Detection}. CVPR, 2022.\par
+\bibitem{pca} J. E. Jackson and G. S. Mudholkar. \href{https://doi.org/10.1080/00401706.1979.10489779}{Control Procedures for Residuals Associated With Principal Component Analysis}. Technometrics 21(3), 1979.\par
+\bibitem{dino} M. Oquab et al. \href{https://arxiv.org/abs/2304.07193v2}{DINOv2: Learning Robust Visual Features without Supervision}. arXiv:2304.07193v2, 2024.\par
+\bibitem{hog} N. Dalal and B. Triggs. \href{https://doi.org/10.1109/CVPR.2005.177}{Histograms of Oriented Gradients for Human Detection}. CVPR, 2005.\par
+\bibitem{mvtec} P. Bergmann, M. Fauser, D. Sattlegger and C. Steger. \href{https://doi.org/10.1109/CVPR.2019.00982}{MVTec AD: A Comprehensive Real-World Dataset for Unsupervised Anomaly Detection}. CVPR, 2019.\par
+\bibitem{stats} Q. Chen, H. Luo, C. Lv and Z. Zhang. \href{https://doi.org/10.1007/978-3-031-72855-6_3}{A Unified Anomaly Synthesis Strategy with Gradient Ascent for Industrial Anomaly Detection and Localization}. ECCV, 2024. \href{https://www.ecva.net/papers/eccv_2024/papers_ECCV/papers/08382-supp.pdf}{Supplement, Table S1}.\par
+\end{thebibliography}
+\end{document}
+
+% Source notes for authors. These comments are excluded from the typeset paper.
+% # SubInspect source notes
+%
+% ## Scope and precedence
+%
+% The reference is [SubspaceAD v3](https://arxiv.org/html/2602.23013v3) ([record](https://arxiv.org/abs/2602.23013)) and the [upstream release](https://github.com/CLendering/SubspaceAD/tree/ef56d5c8ab2f1feb7dda1c93b25cc3f73f0960d7) at local HEAD ef56d5c8ab2f1feb7dda1c93b25cc3f73f0960d7. The manuscript describes the whole-image few-shot path in the local [SubInspect project](https://github.com/TruongDat05/subinspect), HEAD 74cb02e6aa6eab243b56a75a8bf5399f601667c8. The project URL is supplied by the authors. Remote synchronization was not tested. Paths below are relative to the indicated checkout. This was a static review. No data archive, weights, inference or benchmark run was required.
+%
+% ## Reconciliation of the article and the implementations
+%
+% | Topic | Evidence and decision |
+% |---|---|
+% | Study scope | Both READMEs and SubspaceAD §§3, 4.1, 4.3 describe the normal-only PCA setting. Upstream scripts/benchmark_few_shot.sh covers MVTec AD and VisA. The manuscript uses the local configs/mvtec.yaml and configs/mpdd.yaml. MPDD and the proposed HOG comparison belong to SubInspect. |
+% | Seeds | The paper reports five runs. The shell script invokes seed 42 for each shot count. SubInspect src/subinspect/config.py fixes 42 through 46. Local data/augmentation.py uses a fresh Python Random(seed) on sorted IDs and a separate seeded CPU Torch generator for angles. Upstream main.py lines 195 to 201 and 323 use global RNGs. Identical seeds need not produce identical supports between repositories. |
+% | Augmentation | Paper §§3.2 and 4.3, upstream src/subspacead/config.py, data/transforms.py and main.py lines 279 to 286 and 488 to 498 support originals plus 30 rotations with the transistor exception. Local data/augmentation.py, features/dinov2.py and runner.py establish order, fill, interpolation and manifest replay. |
+% | Hidden states | Paper §3.2 Eq. 2 and §4.3 name layers 22 to 28 without explicitly settling the index origin. The shell script and both YAML files specify negative indices. Upstream core/extractor.py indexes the tuple directly. Local features/dinov2.py removes five prefix tokens and averages raw vectors. For index i below zero, tuple entry 41+i corresponds to zero-based block 40+i. Thus -12 through -18 select entries 29 through 23, blocks 28 through 22, or one-based blocks 29 through 23. The paper range agrees under zero-based numbering only. We do not shift the script indices. |
+% | PCA passes | Paper §3.3 and Eqs. 3 to 6 describe one support matrix. Upstream core/pca.py lines 69 to 95 calls the generator twice. The whole-image generator in main.py lines 487 to 498 can draw fresh rotations on each call. Local core/pca.py stores batches once and reads them back. The manuscript follows this implementation, using the same rows, sample covariance, float64 eigensolver and smallest rank reaching 0.99. |
+% | Residual | Upstream post_process/scoring.py and local core/scoring.py project centered descriptors, restore the mean and sum squared errors with no leading directions removed. No whitening, optional masks, contrast preprocessing or specular suppression enter the protocol. |
+% | Spatial and image scores | Paper §3.4 Eq. 7 describes a percentile tail on patch scores and original-size localization. Upstream main.py lines 1095 to 1136, post_process/scoring.py lines 152 to 176 and utils/common.py lines 112 to 117 use a fixed count on the final map. Local core/postprocess.py and evaluation/metrics.py implement float32 bilinear resize to 672 square, Gaussian 3 by 3 with sigma 4, then exactly 4515 pixels by partial selection. These procedures can differ even without ties. SubInspect follows the code. Ground truth uses PIL nearest. |
+% | Evaluation | Upstream main.py lines 99 to 190 and 1289 onward, local evaluation/metrics.py and evaluation/aggregation.py specify raw scores, AP and the AU-PRO implementation in §5.3. Equal scores pass the threshold. The first anchor is (0,0). Regions are counted per image, negatives across all images. Undefined metrics invalidate a run. The local aggregate requires a complete grid and uses ddof=1 after scaling to percentages. The upstream optional F1 path is excluded. |
+% | Splits | Upstream data/datasets.py defines MVTec train/good, test and ground_truth. Local data/base.py rejects missing anomaly masks. Local data/mpdd.py accepts validation or test as the MPDD held-out directory and rejects two populated alternatives. The manifest pairs branches by support identity and angles, without fitting across categories. |
+%
+% The [checkpoint configuration](https://huggingface.co/facebook/dinov2-with-registers-giant/blob/8d0d49f77fb8b5dd78842496ff14afe7dd4d85cb/config.json) and [image processor](https://huggingface.co/facebook/dinov2-with-registers-giant/blob/8d0d49f77fb8b5dd78842496ff14afe7dd4d85cb/preprocessor_config.json) provide the width, block count, registers, patch size and channel statistics. SubInspect overrides the default resize and disables cropping. Transformers 5.13.0 in constraints-tested.txt matches the locally inspected models/dinov2_with_registers/modeling_dinov2_with_registers.py and utils/output_capturing.py. The encoder captures the first block input followed by block outputs. No checkpoint forward pass was run.
+%
+% ## Proposed HOG branch
+%
+% Dalal and Triggs [6] motivate local orientation histograms and overlapping block normalization. Section 4.4 fixes SubInspect-specific choices including RGB weights, replicated image borders, full-image differences, unsigned circular interpolation, hard cell assignment, no gamma correction, L2-Hys clipping and epsilon. These choices define a reproducible variant. They do not imply exact equivalence to a library default. The geometry gives (672 - 32)/16 + 1 = 41 origins per axis and (4 - 2 + 1)^2 × 4 × 9 = 324 coordinates. Four, two or one window covers each pixel depending on position.
+%
+% The local extractor is DINOv2. The proposed HOG descriptor and overlap averaging are absent from the inspected runner. Applying the current bilinear patch-grid routine directly to a 41 by 41 HOG grid would violate §4.6. Only smoothing, pooling and evaluation are common after dense map construction. Figure 1 is an original schematic. Its part outlines and projections are geometric illustrations without measured values.
+%
+% ## Reference checks and boundaries
+%
+% The eight bibliography keys follow verified metadata. Numbering in both manuscripts is subspace, mpdd, patch, pca, dino, hog, mvtec, stats.
+%
+% - [1] [SubspaceAD v3](https://arxiv.org/abs/2602.23013v3) is the direct method source. [5] [DINOv2 v2](https://arxiv.org/abs/2304.07193v2) supports self-supervised pretraining. Its year is the revision year. Register count comes from the checkpoint.
+% - [3] [PatchCore](https://arxiv.org/abs/2106.08265) motivates the memory-bank comparison. [4] [Jackson and Mudholkar](https://www.stat.cmu.edu/technometrics/70-79/VOL-21-03/v2103341.pdf) motivates PCA residual analysis. [6] [Dalal and Triggs](https://doi.org/10.1109/CVPR.2005.177) concerns human detection.
+% - [7] [MVTec AD](https://www.mvtec.com/research-teaching/datasets/mvtec-ad) and the [CVPR paper](https://www.mvtec.com/fileadmin/Redaktion/mvtec.com/05_research_teaching/datasets/mvtec_ad.pdf) give 3629 + 467 + 1258 = 5354. [2] [MPDD release](https://github.com/stepanje/MPDD) and [ICUMT paper](https://doi.org/10.1109/ICUMT54235.2021.9631567) identify the dataset. [8] [ECCV supplement, Table S1](https://www.ecva.net/papers/eccv_2024/papers_ECCV/papers/08382-supp.pdf) independently tabulates both datasets, including 888 + 176 + 282 = 1346 for MPDD. Counts are published totals, not local file counts.
+% - Bibliographic data came from arXiv records and DOI metadata. No unresolved citation keys remain. No performance estimate, public release status, exact replication of upstream random draws or server-side arXiv compilation is asserted.

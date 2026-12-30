@@ -1,8 +1,13 @@
-"""Whole-image postprocessing matching SubspaceAD's released pipeline.
+"""Paper-first image scoring and native-resolution pixel localization.
 
-Adapted from SubspaceAD's ``post_process/scoring.py`` and ``main.py``
-(Apache-2.0). Modified for SubInspect: narrow public API, explicit validation,
-and a PIL nearest-neighbor mask helper; optional research branches are omitted.
+Eq. 7 aggregates raw patch scores, independently of the pixel map. Section 3.4
+upsamples bilinearly before Gaussian smoothing with sigma=4. The paper leaves
+the finite kernel support and boundary rule unspecified; this implementation
+uses a normalized 33x33 support (truncate=4) with half-sample reflected edges.
+Raw scores are retained for metrics; visualization may normalize separately.
+
+Adapted from SubspaceAD's post_process/scoring.py and main.py (Apache-2.0),
+with paper-aligned scoring/localization and explicit numerical conventions.
 """
 
 from __future__ import annotations
@@ -10,12 +15,15 @@ from __future__ import annotations
 import cv2
 import numpy as np
 from PIL import Image
+from scipy.ndimage import gaussian_filter
 
 
 def _check_2d(array: np.ndarray, name: str) -> np.ndarray:
     array = np.asarray(array)
     if array.ndim != 2 or array.size == 0:
         raise ValueError(f"{name} must be a nonempty 2D array")
+    if array.dtype.kind not in "iuf" or not np.isfinite(array).all():
+        raise ValueError(f"{name} must contain finite real numeric values")
     return array
 
 
@@ -29,26 +37,29 @@ def _check_resolution(res: int) -> int:
     return int(res)
 
 
-def anomaly_map(grid: np.ndarray, res: int) -> np.ndarray:
-    """Resize a patch-score grid and apply the upstream 3x3 Gaussian blur.
+def anomaly_map(grid: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
+    """Bilinearly resize to native ``(height, width)``, then smooth at sigma=4.
 
-    Scores become float32 before OpenCV bilinear interpolation. The Gaussian
-    sigma is 4.0 and OpenCV's default reflected border handling is retained.
-    Scores are never normalized, so different images remain comparable.
+    Float64 scores preserve raw ranking precision. A Gaussian with truncate=4
+    gives radius 16, hence 33 samples per axis. ``reflect`` is SciPy's
+    half-sample symmetric boundary rule. These support/boundary conventions
+    make the paper's otherwise unspecified Gaussian operation reproducible.
     """
     grid = _check_2d(grid, "grid")
-    res = _check_resolution(res)
+    if not isinstance(shape, tuple) or len(shape) != 2:
+        raise ValueError("shape must be a (height, width) tuple of positive integers")
+    height, width = (_check_resolution(value) for value in shape)
     resized = cv2.resize(
-        grid.astype(np.float32, copy=False), (res, res), interpolation=cv2.INTER_LINEAR
+        grid.astype(np.float64, copy=False), (width, height), interpolation=cv2.INTER_LINEAR
     )
-    return cv2.GaussianBlur(resized, (3, 3), 4.0)
+    return gaussian_filter(resized, sigma=4.0, truncate=4.0, mode="reflect")
 
 
 def resize_mask(mask: np.ndarray, res: int) -> np.ndarray:
-    """Resize a ground-truth mask with PIL nearest interpolation; return 0/1 uint8.
+    """Legacy square-mask utility; return binary uint8 using PIL nearest.
 
-    This matches the upstream whole-image, no-crop mask path. PIL's sampling
-    coordinates differ from OpenCV's nearest-neighbor implementation.
+    The canonical evaluator retains native ground truth and does not call this
+    helper. It remains available for external visualization utilities.
     """
     mask = _check_2d(mask, "mask")
     res = _check_resolution(res)
@@ -58,13 +69,13 @@ def resize_mask(mask: np.ndarray, res: int) -> np.ndarray:
     ).astype(np.uint8)
 
 
-def image_score(heatmap: np.ndarray) -> float:
-    """Return the upstream ``mtop1p`` score: mean of the top floor(1%) pixels.
+def image_score(grid: np.ndarray) -> float:
+    """Mean patch scores at or above the 99th percentile (paper Eq. 7).
 
-    At least one pixel is selected. Retaining argpartition's selected ordering
-    also retains the upstream floating-point reduction behavior.
+    Use the raw patch grid before resizing or smoothing. The percentile uses
+    NumPy's linear interpolation convention; all scores tied at the threshold
+    are included, so the selected set can contain more than 1% of patches.
     """
-    flat = _check_2d(heatmap, "heatmap").ravel()
-    k = max(1, int(flat.size * 0.01))
-    indices = np.argpartition(flat, -k)[-k:]
-    return float(np.mean(flat[indices]))
+    flat = _check_2d(grid, "grid").astype(np.float64, copy=False).ravel()
+    threshold = np.percentile(flat, 99, method="linear")
+    return float(np.mean(flat[flat >= threshold]))

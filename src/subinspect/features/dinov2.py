@@ -1,4 +1,4 @@
-"""Frozen patch features for the released SubspaceAD DINOv2 workflow.
+"""Frozen patch features for the paper-first SubspaceAD DINOv2 workflow.
 
 Adapted from SubspaceAD core/extractor.py (Apache-2.0).
 Modified for SubInspect: pinned revision, frozen inference, manifest rotations,
@@ -19,10 +19,12 @@ from transformers import AutoModel, BitImageProcessorPil
 class Dino:
     """Load a register-token DINOv2 model and extract [B, h, w, d] features.
 
-    ``layers`` indexes ``outputs.hidden_states`` directly, as in SubspaceAD;
-    index zero is the embedding output and negative indices are supported.
-    The benchmark uses giant, layers -12 through -18, res=672, float32, square
-    resize, no center crop, and checkpoint-provided rescale/normalization.
+    ``layers`` contains positive, 1-based transformer block numbers. They index
+    ``outputs.hidden_states`` directly because index zero is the embedding
+    output. The paper's benchmark uses giant blocks 22 through 28, res=672,
+    float32, square resize, no center crop, and checkpoint normalization.
+    Negative release indices are deliberately rejected: on giant's 41 hidden
+    states, -12 through -18 select blocks 29 through 23 rather than 22–28.
     """
 
     def __init__(
@@ -35,10 +37,13 @@ class Dino:
     ) -> None:
         if not checkpoint or not revision:
             raise ValueError("checkpoint and revision must be explicit")
-        if not layers or any(
-            not isinstance(i, int) or isinstance(i, bool) for i in layers
+        if (
+            not isinstance(layers, (tuple, list))
+            or not layers
+            or any(type(i) is not int or i < 1 for i in layers)
+            or len(set(layers)) != len(layers)
         ):
-            raise ValueError("layers must contain integer hidden-state indices")
+            raise ValueError("layers must contain unique positive 1-based block numbers")
         if not isinstance(res, int) or isinstance(res, bool) or res < 1:
             raise ValueError("res must be a positive integer")
         self.checkpoint = checkpoint
@@ -64,9 +69,9 @@ class Dino:
             raise ValueError("checkpoint must contain register tokens")
         if res % self.patch_size:
             raise ValueError("res must be divisible by the model patch size")
-        states = int(config.num_hidden_layers) + 1
-        if any(i < -states or i >= states for i in self.layers):
-            raise ValueError(f"layers must index the {states} available hidden states")
+        blocks = int(config.num_hidden_layers)
+        if any(i > blocks for i in self.layers):
+            raise ValueError(f"layers must select transformer blocks in [1, {blocks}]")
         self.model.requires_grad_(False)
         self.model.eval().to(device=self.device, dtype=torch.float32)
 

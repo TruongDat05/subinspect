@@ -38,6 +38,12 @@ def test_invalid_config(change):
         Config(dataset="mvtec", **change)
 
 
+@pytest.mark.parametrize("layers", [(0,), (-1,), (41,), (22, 22)])
+def test_layers_are_explicit_one_based_blocks(layers):
+    with pytest.raises(ValidationError):
+        Config(dataset="mvtec", layers=layers)
+
+
 def test_main_configs():
     for name in ("mvtec", "mpdd"):
         path = Path(__file__).resolve().parents[1] / "configs" / f"{name}.yaml"
@@ -166,3 +172,119 @@ def test_grid_resume_and_failure(rig, monkeypatch):
     assert not calls
     runner.execute(cfg, root, output)
     assert len(calls) == 3
+
+
+def test_native_predictions_can_be_verified_without_extractor_or_dataset(rig, monkeypatch):
+    root, output, calls = rig
+    # Keep a different, rectangular native resolution for the defective image.
+    Image.new("RGB", (27, 41), 9).save(root / "bottle/test/scratch/9.png")
+    mask = np.zeros((41, 27), dtype=np.uint8)
+    mask[12:18, 10:15] = 255
+    Image.fromarray(mask).save(root / "bottle/ground_truth/scratch/9_mask.png")
+    cfg = Config(dataset="mvtec", image_res=28, aug_count=0, device="cpu")
+    response = runner.execute(cfg, root, output, ("bottle", 1, 42))
+    folder = Path(response["folder"])
+    result = json.loads((folder / "result.json").read_text())
+    assert {tuple(p["shape"]) for p in result["predictions"]} == {(34, 30), (41, 27)}
+    for prediction in result["predictions"]:
+        with np.load(folder / prediction["file"], allow_pickle=False) as arrays:
+            assert list(arrays["mask"].shape) == prediction["shape"]
+            # The 2x2 patch fixture has one value above its 99th percentile.
+            assert prediction["image_score"] == float(arrays["patch_scores"].max())
+    assert (folder / result["pca_file"]).is_file()
+    count = len(calls)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Offline verification must not extract features or load data")
+
+    monkeypatch.setattr(dinov2, "Dino", forbidden)
+    monkeypatch.setattr(runner, "load", forbidden)
+    verified = runner.verify_run(folder)
+    assert verified["verified"] and verified["metrics"] == response["metrics"]
+    assert len(calls) == count
+    assert main(["verify", "--run", str(folder)]) == 0
+
+
+@pytest.mark.parametrize("target", ["panel", "prediction", "pca"])
+def test_completion_rejects_altered_binary_artifacts(rig, target):
+    from subinspect.artifacts import completed
+
+    root, output, calls = rig
+    cfg = Config(dataset="mvtec", image_res=28, aug_count=0, device="cpu")
+    response = runner.execute(cfg, root, output, ("bottle", 1, 42))
+    folder = Path(response["folder"])
+    config = json.loads((folder / "config.json").read_text())
+    manifest = json.loads((folder / "manifest.json").read_text())
+    result = json.loads((folder / "result.json").read_text())
+    names = {
+        "panel": result["panels"][0]["file"],
+        "prediction": result["predictions"][0]["file"],
+        "pca": result["pca_file"],
+    }
+    assert completed(folder, config, manifest) == response["metrics"]
+    (folder / names[target]).write_bytes(b"corrupted artifact")
+    assert completed(folder, config, manifest) is None
+    with pytest.raises(ValueError, match="artifacts"):
+        runner.verify_run(folder)
+    count = len(calls)
+    runner.execute(cfg, root, output, ("bottle", 1, 42))
+    assert len(calls) > count
+    assert runner.verify_run(folder)["verified"]
+
+
+def test_replay_reads_manifest_without_resampling(rig, monkeypatch):
+    root, output, _ = rig
+    cfg = Config(dataset="mvtec", image_res=28, aug_count=2, device="cpu")
+    response = runner.execute(cfg, root, output, ("bottle", 2, 42))
+    folder = Path(response["folder"])
+    manifest = json.loads((folder / "manifest.json").read_text())
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Replay must consume saved IDs and angles")
+
+    monkeypatch.setattr(runner, "plan", forbidden)
+    replayed = runner.execute(cfg, root, output / "copy", ("bottle", 2, 42), replay=manifest)
+    assert replayed["metrics"] == response["metrics"]
+    assert runner.verify_run(Path(replayed["folder"]))["verified"]
+
+
+def test_doctor_does_not_load_model(monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("doctor must not load/download model weights")
+
+    monkeypatch.setattr(dinov2, "Dino", forbidden)
+    assert main(["doctor", "--config", "configs/mvtec.yaml"]) == 0
+
+
+@pytest.mark.parametrize("filename", ["config.json", "manifest.json"])
+def test_verify_binds_experiment_metadata_to_completion(rig, filename):
+    root, output, _ = rig
+    cfg = Config(dataset="mvtec", image_res=28, aug_count=1, device="cpu")
+    response = runner.execute(cfg, root, output, ("bottle", 1, 42))
+    folder = Path(response["folder"])
+    path = folder / filename
+    content = json.loads(path.read_text())
+    if filename == "config.json":
+        content["config"]["revision"] = "0" * 40
+    else:
+        content["seed"] = 43
+    path.write_text(json.dumps(content))
+    with pytest.raises(ValueError, match="artifacts"):
+        runner.verify_run(folder)
+
+
+def test_same_run_cannot_be_overwritten_by_another_process(rig):
+    import fcntl
+
+    root, output, calls = rig
+    cfg = Config(dataset="mvtec", image_res=28, aug_count=0, device="cpu")
+    response = runner.execute(cfg, root, output, ("bottle", 1, 42))
+    folder = Path(response["folder"])
+    (folder / "status.json").unlink()
+    before = len(calls)
+    with (folder / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(RuntimeError, match="already active"):
+            runner.execute(cfg, root, output, ("bottle", 1, 42))
+    assert len(calls) == before
+    assert runner.execute(cfg, root, output, ("bottle", 1, 42))["metrics"] == response["metrics"]

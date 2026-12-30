@@ -8,12 +8,16 @@ import yaml
 
 from .config import SHOTS, read_config
 from .data import audit, categories, check_counts, load
-from .runner import execute
+from .runner import execute, verify_run
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="subinspect", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    doctor = commands.add_parser("doctor", help="check hardware and protocol without downloading weights")
+    doctor.add_argument("--config", required=True, type=Path)
+    verify = commands.add_parser("verify", help="verify hashes and recompute metrics without DINOv2")
+    verify.add_argument("--run", required=True, type=Path)
     for name, help_text in (
         ("check", "audit one category or verify the complete dataset"),
         ("run", "run one category, shot and seed; export panels"),
@@ -38,13 +42,27 @@ def main(argv=None) -> int:
             cmd.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
     try:
+        if args.command == "doctor":
+            from .artifacts import runtime_info
+            from .config import PROTOCOL
+
+            print(json.dumps({**runtime_info(read_config(args.config)), "protocol": PROTOCOL}, indent=2))
+            return 0
+        if args.command == "verify":
+            print(json.dumps(verify_run(args.run), indent=2))
+            return 0
         manifest = None
         if args.command == "replay":
             from .config import Config
 
             manifest = json.loads(args.manifest.read_text())
+            from .config import PROTOCOL
+
+            saved_config = json.loads(args.manifest.with_name("config.json").read_text())
+            if saved_config.get("protocol") != PROTOCOL:
+                raise ValueError("Manifest uses an older/different protocol; it cannot be replayed as paper-v1")
             cfg = Config.model_validate(
-                json.loads(args.manifest.with_name("config.json").read_text())["config"]
+                saved_config["config"]
             )
             args.category, args.k, args.seed = (
                 manifest[key] for key in ("category", "k", "seed")

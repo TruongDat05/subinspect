@@ -7,12 +7,14 @@ import subprocess
 from importlib.metadata import version
 from pathlib import Path
 
+import numpy as np
 import torch
 
 from .config import PROTOCOL, Config
 from .evaluation.metrics import METRICS
 
 UPSTREAM = "ef56d5c8ab2f1feb7dda1c93b25cc3f73f0960d7"
+WEIGHT_BYTES = 1_136_486_912 * 4
 
 
 def digest(obj: dict) -> str:
@@ -25,6 +27,57 @@ def write(path: Path, obj: dict) -> None:
     temp = path.with_suffix(".tmp")
     temp.write_text(json.dumps(obj, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     temp.replace(path)
+
+
+def write_arrays(path: Path, **arrays: np.ndarray) -> None:
+    """Publish a complete compressed array file atomically, without pickle."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(".npz.tmp")
+    with temp.open("wb") as stream:
+        np.savez_compressed(stream, **arrays)
+    temp.replace(path)
+
+
+def file_digest(path: Path) -> str:
+    result = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            result.update(block)
+    return result.hexdigest()
+
+
+def artifact_path(folder: Path, name: str) -> Path:
+    """Artifact names must remain within their run directory."""
+    relative = Path(name)
+    if relative.is_absolute() or ".." in relative.parts:
+        raise ValueError(f"Invalid artifact path: {name}")
+    path = folder / relative
+    if not path.resolve().is_relative_to(folder.resolve()):
+        raise ValueError(f"Artifact escapes run directory: {name}")
+    return path
+
+
+def runtime_info(cfg: Config) -> dict:
+    """Report hardware limits without loading or downloading checkpoint weights."""
+    cuda = torch.cuda.is_available()
+    total = torch.cuda.get_device_properties(0).total_memory if cuda else 0
+    # This reserve is a device selection heuristic, not a peak-memory guarantee.
+    suggested = "cuda" if total >= WEIGHT_BYTES + 2 * 1024**3 else "cpu"
+    device = suggested if cfg.device == "auto" else cfg.device
+    if device == "cuda" and (not cuda or total <= WEIGHT_BYTES):
+        raise ValueError(
+            "CUDA cannot hold the float32 Giant weights on this device; "
+            "select device: cpu or use a GPU with more memory."
+        )
+    return {
+        "device": device,
+        "checkpoint": cfg.checkpoint,
+        "revision": cfg.revision,
+        "weight_bytes_lower_bound": WEIGHT_BYTES,
+        "gpu": torch.cuda.get_device_name(0) if cuda else None,
+        "gpu_total_bytes": total,
+        "note": "Giant is preserved. CPU is valid but slower; peak RAM/VRAM exceeds weight storage.",
+    }
 
 
 def provenance(cfg: Config) -> dict:
@@ -46,16 +99,7 @@ def provenance(cfg: Config) -> dict:
             ).stdout.strip()
             or None
         )
-    device = cfg.device
-    if device == "auto":
-        # A hard lower bound from the pinned Giant checkpoint metadata.
-        weight_bytes = 1_136_486_912 * 4
-        device = "cpu"
-        if (
-            torch.cuda.is_available()
-            and torch.cuda.get_device_properties(0).total_memory > weight_bytes
-        ):
-            device = "cuda"
+    device = runtime_info(cfg)["device"]
     packages = (
         "numpy",
         "torch",
@@ -80,6 +124,8 @@ def provenance(cfg: Config) -> dict:
         "gpu": torch.cuda.get_device_name()
         if device == "cuda" and torch.cuda.is_available()
         else None,
+        "deterministic_algorithms": True,
+        "tf32": False,
     }
 
 
@@ -105,6 +151,12 @@ def completed(folder: Path, config: dict, manifest: dict) -> dict | None:
             return None
         if read("config.json") != config or read("manifest.json") != manifest:
             return None
+        if (
+            status.get("config_sha256") != digest(config)
+            or status.get("manifest_sha256") != digest(manifest)
+            or status.get("identity_sha256") != digest({"config": config, "manifest": manifest})
+        ):
+            return None
         result = read("result.json")
         if not isinstance(result, dict) or status.get("result_sha256") != digest(
             result
@@ -112,8 +164,17 @@ def completed(folder: Path, config: dict, manifest: dict) -> dict | None:
             return None
         if not valid_metrics(result.get("metrics")):
             return None
-        for panel in result["panels"]:
-            if not (folder / panel["file"]).is_file():
+        files = result["files"]
+        if not isinstance(files, dict) or not isinstance(result["predictions"], list):
+            return None
+        required = {result["pca_file"]}
+        required.update(p["file"] for p in result["panels"])
+        required.update(p["file"] for p in result["predictions"])
+        if not required.issubset(files) or not result["predictions"]:
+            return None
+        for name, expected in files.items():
+            path = artifact_path(folder, name)
+            if not path.is_file() or file_digest(path) != expected:
                 return None
         return result["metrics"]
     except (OSError, KeyError, ValueError, TypeError):

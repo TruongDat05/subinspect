@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "subinspect"
-version = "0.1.0"
+version = "0.2.0"
 description = "Few-shot industrial anomaly detection with frozen DINOv2 and PCA"
 requires-python = ">=3.11"
 license = "Apache-2.0"

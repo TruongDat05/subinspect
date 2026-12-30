@@ -38,6 +38,19 @@ def test_bad_features(x):
         fit([x], 0.99)
 
 
+def test_projection_keeps_fitted_subspace_precision_for_float32_descriptors():
+    from subinspect.core.pca import PCA as Parameters
+
+    # An exact rank-one affine plane; rounding its mean to float32 would lose
+    # the sub-unit offsets at this magnitude and bias orthogonal residuals.
+    mu = np.array([100_000_001.0, 100_000_003.0])
+    components = np.array([[1.0], [0.0]])
+    pca = Parameters(mu, components, 10)
+    x = np.array([[100_000_000.0, 100_000_000.0]], dtype=np.float32)
+    np.testing.assert_array_equal(reconstruct(x, pca), [[100_000_000.0, 100_000_003.0]])
+    np.testing.assert_array_equal(score(x, pca), [9.0])
+
+
 def test_cuda_projector_if_available():
     import torch
 

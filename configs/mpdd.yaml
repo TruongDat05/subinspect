@@ -2,7 +2,8 @@ dataset: mpdd
 checkpoint: facebook/dinov2-with-registers-giant
 revision: 8d0d49f77fb8b5dd78842496ff14afe7dd4d85cb
 image_res: 672
-layers: [-12, -13, -14, -15, -16, -17, -18]
+# Positive, 1-based transformer blocks; hidden_states[0] is the embedding.
+layers: [22, 23, 24, 25, 26, 27, 28]
 aggregation: mean
 batch_size: 1
 aug_count: 30

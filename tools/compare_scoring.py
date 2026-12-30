@@ -1,4 +1,8 @@
-"""Read only the released reconstruction functions and compare identical inputs."""
+"""Check float64 reconstruction algebra against the released formula.
+
+Inputs are explicitly promoted to double, as required by paper-v1. This does
+not assert parity with the release's float32 end-to-end scoring pipeline.
+"""
 
 import sys
 from pathlib import Path
@@ -26,9 +30,11 @@ def main(root: Path):
                 "k": model.components.shape[1],
             }
             test = rng.normal(size=(51, dimension)).astype(dtype)
-            ref = upstream["_calculate_pca_scores"](test, params, "reconstruction", 0)
+            ref = upstream["_calculate_pca_scores"](
+                test.astype(np.float64), params, "reconstruction", 0
+            )
             np.testing.assert_array_equal(score(test, model), ref)
-    print("PASS: 6 identical reconstruction score arrays (float32 and float64)")
+    print("PASS: 6 float64 reconstruction arrays match the projection formula")
 
 
 if __name__ == "__main__":

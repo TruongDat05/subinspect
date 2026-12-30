@@ -1,5 +1,8 @@
 """One independent PCA per category, shot and seed. No test features in fit."""
 
+import json
+import math
+import os
 import random
 import traceback
 from datetime import UTC, datetime
@@ -9,24 +12,37 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .artifacts import completed, digest, provenance, valid_metrics, write
+from .artifacts import (
+    artifact_path,
+    completed,
+    digest,
+    file_digest,
+    provenance,
+    valid_metrics,
+    write,
+    write_arrays,
+)
 from .config import SEEDS, SHOTS, Config
 from .core.pca import fit
-from .core.postprocess import anomaly_map, resize_mask
+from .core.postprocess import anomaly_map, image_score
 from .core.scoring import score
 from .data import Sample, audit, categories, check_counts, load, read_mask
 from .data.augmentation import plan
 from .evaluation.aggregation import aggregate
-from .evaluation.metrics import evaluate
+from .evaluation.metrics import StreamingEvaluator
 from .visualization import save_panel
 
 
 def seed_all(seed: int) -> None:
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.backends.cudnn.benchmark = False
     torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.allow_tf32 = False
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.use_deterministic_algorithms(True)
 
 
 def batches(items: list, size: int):
@@ -42,6 +58,14 @@ def experiment(
     device: str,
     folder: Path,
 ) -> dict:
+    folder.mkdir(parents=True, exist_ok=True)
+
+    def progress(message: str) -> None:
+        line = f"{datetime.now(UTC).isoformat()} {message}"
+        print(line, flush=True)
+        with (folder / "progress.log").open("a", encoding="utf-8") as log:
+            print(line, file=log)
+
     train = {s.id: s.image for s in samples if s.split == "train" and s.label == 0}
     views = [
         (train[key], angle)
@@ -50,31 +74,60 @@ def experiment(
     ]
 
     def tokens():
-        for batch in batches(views, cfg.batch_size):
+        for i, batch in enumerate(batches(views, cfg.batch_size), start=1):
             features = extract(batch)
+            progress(f"Support views {min(i * cfg.batch_size, len(views))}/{len(views)}")
             yield features.reshape(-1, features.shape[-1])
 
+    progress(f"Fitting PCA from {len(support)} support images, {len(views)} fixed views")
     model = fit(tokens(), cfg.pca_ev, device)
+    progress(f"PCA fitted: {model.tokens} tokens, rank {model.components.shape[1]}")
+    pca_file = "pca.npz"
+    write_arrays(
+        folder / pca_file,
+        mu=model.mu,
+        components=model.components,
+        tokens=np.asarray(model.tokens, dtype=np.int64),
+    )
+    files = {pca_file: file_digest(folder / pca_file)}
     test = [s for s in samples if s.split == "test"]
-    shape = (len(test), cfg.image_res, cfg.image_res)
-    maps = np.empty(shape, dtype=np.float32)
-    masks = np.empty(shape, dtype=np.uint8)
-    panels = []
-    i = 0
-    for group in batches(test, cfg.batch_size):
-        features = extract([(s.image, None) for s in group])
-        grids = score(features.reshape(-1, features.shape[-1]), model).reshape(
-            features.shape[:3]
-        )
-        for s, grid in zip(group, grids, strict=True):
-            maps[i] = anomaly_map(grid, cfg.image_res)
-            masks[i] = resize_mask(read_mask(s), cfg.image_res)
-            if len(panels) < cfg.vis_count:
-                name = f"panel-{i:03}.png"
-                save_panel(folder / name, s.image, masks[i], maps[i])
-                panels.append({"file": name, "id": s.id})
-            i += 1
-    metrics = evaluate([s.label for s in test], masks, maps)
+    panels, predictions = [], []
+    with StreamingEvaluator(work_dir=folder) as evaluator:
+        for group in batches(test, cfg.batch_size):
+            features = extract([(s.image, None) for s in group])
+            grids = score(features.reshape(-1, features.shape[-1]), model).reshape(
+                features.shape[:3]
+            )
+            for s, grid in zip(group, grids, strict=True):
+                i = len(predictions)
+                # Eq. 7 pools raw PATCH scores before any spatial processing.
+                scalar = image_score(grid)
+                mask = read_mask(s)
+                heatmap = anomaly_map(grid, mask.shape)
+                evaluator.update(s.label, mask, heatmap, scalar)
+                name = f"predictions/{i:05}.npz"
+                # Native heatmaps are exactly reconstructable from this grid.
+                # Persisting every dense map would multiply disk use by ~200x.
+                write_arrays(folder / name, patch_scores=grid, mask=mask)
+                files[name] = file_digest(folder / name)
+                predictions.append(
+                    {
+                        "id": s.id,
+                        "label": s.label,
+                        "image_score": scalar,
+                        "shape": list(mask.shape),
+                        "file": name,
+                    }
+                )
+                if len(panels) < cfg.vis_count:
+                    name = f"panel-{i:03}.png"
+                    save_panel(folder / name, s.image, mask, heatmap)
+                    files[name] = file_digest(folder / name)
+                    panels.append({"file": name, "id": s.id})
+            progress(f"Test images {len(predictions)}/{len(test)}")
+        progress("Computing exact native-resolution pixel metrics from disk-backed scores")
+        metrics = evaluator.compute()
+        progress("Metrics computed")
     if not valid_metrics(metrics):
         raise ValueError(f"Undefined metrics, check test classes and masks: {metrics}")
     return {
@@ -83,10 +136,79 @@ def experiment(
         "tokens": model.tokens,
         "rank": model.components.shape[1],
         "test_count": len(test),
+        "pca_file": pca_file,
+        "predictions": predictions,
+        "files": files,
     }
 
 
+def verify_run(folder: Path) -> dict:
+    """Verify every artifact and recompute metrics without data or model weights."""
+    folder = Path(folder)
+    config = json.loads((folder / "config.json").read_text(encoding="utf-8"))
+    manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    if completed(folder, config, manifest) is None:
+        raise ValueError("Run is incomplete, stale, or has altered/missing artifacts")
+    # A changed interpretation of saved grids must never silently verify old runs.
+    from .config import PROTOCOL
+
+    if config.get("protocol") != PROTOCOL:
+        raise ValueError("Saved run uses a different protocol; keep its original evaluator")
+    result = json.loads((folder / "result.json").read_text(encoding="utf-8"))
+    with np.load(artifact_path(folder, result["pca_file"]), allow_pickle=False) as pca:
+        mu, components = pca["mu"], pca["components"]
+        if (
+            mu.ndim != 1
+            or components.ndim != 2
+            or components.shape[0] != len(mu)
+            or components.shape[1] != result["rank"]
+            or int(pca["tokens"]) != result["tokens"]
+            or not np.isfinite(mu).all()
+            or not np.isfinite(components).all()
+            or not np.allclose(
+                components.T @ components,
+                np.eye(components.shape[1]),
+                rtol=0,
+                atol=1e-10,
+            )
+        ):
+            raise ValueError("Saved PCA parameters are inconsistent")
+    if len(result["predictions"]) != result["test_count"]:
+        raise ValueError("Prediction count differs from test count")
+    with StreamingEvaluator(work_dir=folder) as evaluator:
+        for prediction in result["predictions"]:
+            with np.load(artifact_path(folder, prediction["file"]), allow_pickle=False) as data:
+                grid, mask = data["patch_scores"], data["mask"]
+            scalar = image_score(grid)
+            if scalar != prediction["image_score"] or list(mask.shape) != prediction["shape"]:
+                raise ValueError(f"Prediction metadata differs: {prediction['id']}")
+            evaluator.update(prediction["label"], mask, anomaly_map(grid, mask.shape), scalar)
+        metrics = evaluator.compute()
+    if not valid_metrics(metrics) or any(
+        not math.isclose(metrics[key], value, rel_tol=1e-12, abs_tol=1e-12)
+        for key, value in result["metrics"].items()
+    ):
+        raise ValueError("Recomputed metrics differ from saved results")
+    return {"verified": True, "test_count": result["test_count"], "metrics": metrics}
+
+
 def run_one(folder, config, manifest, cfg, samples, get_extractor):
+    """Prevent two Linux benchmark processes from writing the same run."""
+    import fcntl
+
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / ".lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError(f"Run already active in another process: {folder}") from exc
+        cached = completed(folder, config, manifest)
+        if cached is not None:
+            return cached
+        return _run_one(folder, config, manifest, cfg, samples, get_extractor)
+
+
+def _run_one(folder, config, manifest, cfg, samples, get_extractor):
     folder.mkdir(parents=True, exist_ok=True)
     with (folder / "run.log").open("a", encoding="utf-8") as log:
 
@@ -109,7 +231,13 @@ def run_one(folder, config, manifest, cfg, samples, get_extractor):
                 folder,
             )
             write(folder / "result.json", result)
-            record("complete", result_sha256=digest(result))
+            record(
+                "complete",
+                result_sha256=digest(result),
+                config_sha256=digest(config),
+                manifest_sha256=digest(manifest),
+                identity_sha256=digest({"config": config, "manifest": manifest}),
+            )
             return result["metrics"]
         except BaseException as exc:
             traceback.print_exc(file=log)
@@ -161,19 +289,49 @@ def execute(
         ids = [s.id for s in samples if s.split == "train" and s.label == 0]
         jobs = [single[1:]] if single else product(SHOTS, SEEDS)
         for k, seed in jobs:
-            support = plan(ids, category, k, seed, cfg.aug_count)
+            if replay is None:
+                support = plan(ids, category, k, seed, cfg.aug_count)
+            else:
+                # A replay consumes the recorded views, never a newly sampled plan.
+                order = replay.get("support_order", [])
+                saved = replay.get("support", {})
+                if (
+                    not isinstance(order, list)
+                    or len(order) != k
+                    or not all(isinstance(key, str) for key in order)
+                    or len(set(order)) != k
+                    or not isinstance(saved, dict)
+                    or set(order) != set(saved)
+                    or not set(order).issubset(ids)
+                ):
+                    raise ValueError("Saved manifest contains invalid support IDs/order")
+                support = {key: saved[key] for key in order}
+                count = 0 if category == "transistor" else cfg.aug_count
+                for angles in support.values():
+                    if (
+                        not isinstance(angles, list)
+                        or len(angles) != count
+                        or any(
+                            type(angle) not in (int, float)
+                            or not math.isfinite(angle)
+                            or not 0 <= angle <= 345
+                            for angle in angles
+                        )
+                    ):
+                        raise ValueError("Saved manifest contains invalid rotation angles")
             manifest = {
                 "category": category,
                 "k": k,
                 "seed": seed,
                 "data": data,
                 "support": support,
+                "support_order": list(support),
                 "include_original": True,
             }
             if replay is not None:
-                if manifest != replay or list(support) != list(replay["support"]):
+                if manifest != replay:
                     raise ValueError(
-                        "Saved manifest differs from current data or sampling plan"
+                        "Saved manifest differs from current dataset or experiment settings"
                     )
                 manifest = replay
             key = digest({"config": config, "manifest": manifest})

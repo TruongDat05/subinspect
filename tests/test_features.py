@@ -2,6 +2,7 @@
 
 import json
 import random
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -14,6 +15,7 @@ from transformers import (
 )
 
 from subinspect.data.augmentation import plan
+from subinspect.config import PROTOCOL, Config, read_config
 from subinspect.features.dinov2 import Dino
 
 
@@ -75,9 +77,10 @@ def test_local_dino_patch_mean_preprocessing_rotation_and_batching(
     pixels = np.arange(33 * 21 * 3, dtype=np.uint8).reshape(33, 21, 3)
     path = tmp_path / "image.png"
     Image.fromarray(pixels).save(path)
-    dino = Dino(str(tiny_checkpoint), "local-test", (0, 1, -1), 28, "cpu")
+    dino = Dino(str(tiny_checkpoint), "local-test", (1, 2), 28, "cpu")
     assert not dino.model.training
     assert all(not parameter.requires_grad for parameter in dino.model.parameters())
+    assert all(parameter.dtype == torch.float32 for parameter in dino.model.parameters())
     batch = dino([(path, None), (path, 31.25)])
     assert batch.shape == (2, 2, 2, 16)
     assert batch.dtype == np.float32
@@ -100,7 +103,7 @@ def test_local_dino_patch_mean_preprocessing_rotation_and_batching(
             pixel_values=torch.from_numpy(normalized.transpose(0, 3, 1, 2).copy()),
             output_hidden_states=True,
         ).hidden_states
-        expected = torch.stack([states[i][:, 5:, :] for i in (0, 1, -1)]).mean(0)
+        expected = torch.stack([states[i][:, 5:, :] for i in (1, 2)]).mean(0)
     np.testing.assert_allclose(batch, expected.reshape(2, 2, 2, 16).numpy(), atol=1e-6)
     np.testing.assert_allclose(batch[:1], dino([(path, None)]), atol=1e-6)
     assert dino([]).shape == (0, 2, 2, 16)
@@ -110,9 +113,32 @@ def test_local_dino_patch_mean_preprocessing_rotation_and_batching(
 
 def test_local_dino_rejects_invalid_resolution_and_layer(tiny_checkpoint):
     with pytest.raises(ValueError, match="divisible"):
-        Dino(str(tiny_checkpoint), "local-test", (-1,), 29, "cpu")
-    with pytest.raises(ValueError, match="hidden states"):
-        Dino(str(tiny_checkpoint), "local-test", (-4,), 28, "cpu")
+        Dino(str(tiny_checkpoint), "local-test", (1,), 29, "cpu")
+    with pytest.raises(ValueError, match="transformer blocks"):
+        Dino(str(tiny_checkpoint), "local-test", (3,), 28, "cpu")
+
+
+@pytest.mark.parametrize("layers", [(0,), (-1,), (1, 1), (True,), (1.5,), ()])
+def test_local_dino_rejects_nonpositive_or_invalid_block_numbers(tiny_checkpoint, layers):
+    with pytest.raises(ValueError, match="positive 1-based"):
+        Dino(str(tiny_checkpoint), "local-test", layers, 28, "cpu")
+
+
+@pytest.mark.parametrize("dataset", ["mvtec", "mpdd"])
+def test_paper_config_defaults_and_yaml(dataset):
+    cfg = Config(dataset=dataset)
+    assert cfg.layers == tuple(range(22, 29))
+    assert cfg.image_res == 672
+    assert cfg.checkpoint == "facebook/dinov2-with-registers-giant"
+    assert PROTOCOL["version"] == "paper-v1"
+    path = Path(__file__).resolve().parents[1] / "configs" / f"{dataset}.yaml"
+    assert read_config(path) == cfg
+
+
+@pytest.mark.parametrize("layers", [(0,), (-12,), (41,), (1, 1), (True,), (1.5,), ()])
+def test_config_rejects_ambiguous_or_invalid_block_numbers(layers):
+    with pytest.raises(ValueError, match="1-based transformer block"):
+        Config(dataset="mvtec", layers=layers)
 
 
 def test_tiny_model_end_to_end(tiny_checkpoint, tmp_path):
@@ -140,7 +166,7 @@ def test_tiny_model_end_to_end(tiny_checkpoint, tmp_path):
     cfg = Config(
         dataset="mvtec",
         image_res=28,
-        layers=(-1, -2),
+        layers=(1, 2),
         batch_size=2,
         aug_count=1,
         device="cpu",

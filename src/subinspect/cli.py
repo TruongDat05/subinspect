@@ -44,9 +44,10 @@ def main(argv=None) -> int:
     try:
         if args.command == "doctor":
             from .artifacts import runtime_info
-            from .config import PROTOCOL
+            from .config import protocol_for
 
-            print(json.dumps({**runtime_info(read_config(args.config)), "protocol": PROTOCOL}, indent=2))
+            cfg = read_config(args.config)
+            print(json.dumps({**runtime_info(cfg), "protocol": protocol_for(cfg)}, indent=2))
             return 0
         if args.command == "verify":
             print(json.dumps(verify_run(args.run), indent=2))
@@ -56,14 +57,14 @@ def main(argv=None) -> int:
             from .config import Config
 
             manifest = json.loads(args.manifest.read_text())
-            from .config import PROTOCOL
+            from .config import protocol_for
 
             saved_config = json.loads(args.manifest.with_name("config.json").read_text())
-            if saved_config.get("protocol") != PROTOCOL:
-                raise ValueError("Manifest uses an older/different protocol; it cannot be replayed as paper-v1")
             cfg = Config.model_validate(
                 saved_config["config"]
             )
+            if saved_config.get("protocol") != protocol_for(cfg):
+                raise ValueError("Manifest uses a different protocol; it cannot be replayed by this evaluator")
             args.category, args.k, args.seed = (
                 manifest[key] for key in ("category", "k", "seed")
             )
@@ -104,7 +105,7 @@ def main(argv=None) -> int:
                 print(
                     f"{shot}-shot incomplete: {len(item['missing'])} missing or invalid"
                 )
-        print(args.output / cfg.dataset / "summary.json")
+        print(args.output / cfg.dataset / cfg.method / "summary.json")
         return 0 if all(item["complete"] for item in report.values()) else 1
     except (KeyError, ValueError, OSError, RuntimeError, yaml.YAMLError) as exc:
         parser.error(str(exc))

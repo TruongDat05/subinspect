@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .config import PROTOCOL, Config
+from .config import Config, config_snapshot, protocol_for
 from .evaluation.metrics import METRICS
 
 UPSTREAM = "ef56d5c8ab2f1feb7dda1c93b25cc3f73f0960d7"
@@ -61,6 +61,20 @@ def runtime_info(cfg: Config) -> dict:
     """Report hardware limits without loading or downloading checkpoint weights."""
     cuda = torch.cuda.is_available()
     total = torch.cuda.get_device_properties(0).total_memory if cuda else 0
+    if cfg.method == "hog":
+        device = "cpu" if cfg.device == "auto" else cfg.device
+        if device == "cuda" and not cuda:
+            raise ValueError("CUDA requested for PCA but no CUDA device is available")
+        return {
+            "method": "hog",
+            "device": device,
+            "checkpoint": None,
+            "revision": None,
+            "weight_bytes_lower_bound": 0,
+            "gpu": torch.cuda.get_device_name(0) if cuda else None,
+            "gpu_total_bytes": total,
+            "note": "HOG extraction is deterministic CPU computation with no pretrained weights; device controls PCA.",
+        }
     # This reserve is a device selection heuristic, not a peak-memory guarantee.
     suggested = "cuda" if total >= WEIGHT_BYTES + 2 * 1024**3 else "cpu"
     device = suggested if cfg.device == "auto" else cfg.device
@@ -70,6 +84,7 @@ def runtime_info(cfg: Config) -> dict:
             "select device: cpu or use a GPU with more memory."
         )
     return {
+        "method": "dinov2",
         "device": device,
         "checkpoint": cfg.checkpoint,
         "revision": cfg.revision,
@@ -112,8 +127,8 @@ def provenance(cfg: Config) -> dict:
         "PyYAML",
     )
     return {
-        "config": cfg.model_dump(mode="json"),
-        "protocol": PROTOCOL,
+        "config": config_snapshot(cfg),
+        "protocol": protocol_for(cfg),
         "upstream": UPSTREAM,
         "subinspect": commit,
         "source_sha256": digest(source),

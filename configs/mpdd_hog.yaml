@@ -1,0 +1,8 @@
+dataset: mpdd
+method: hog
+image_res: 672
+batch_size: 1
+aug_count: 30
+pca_ev: 0.99
+vis_count: 3
+device: auto

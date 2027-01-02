@@ -1,4 +1,5 @@
 dataset: mvtec
+method: dinov2
 checkpoint: facebook/dinov2-with-registers-giant
 revision: 8d0d49f77fb8b5dd78842496ff14afe7dd4d85cb
 image_res: 672

@@ -22,7 +22,7 @@ from .artifacts import (
     write,
     write_arrays,
 )
-from .config import SEEDS, SHOTS, Config
+from .config import SEEDS, SHOTS, Config, protocol_for
 from .core.pca import fit
 from .core.postprocess import anomaly_map, image_score
 from .core.scoring import score
@@ -48,6 +48,15 @@ def seed_all(seed: int) -> None:
 def batches(items: list, size: int):
     for i in range(0, len(items), size):
         yield items[i : i + size]
+
+
+def prediction_map(grid: np.ndarray, shape: tuple[int, int], cfg: Config) -> np.ndarray:
+    """Respect descriptor footprints before common native map smoothing."""
+    if cfg.method == "hog":
+        from .features.hog import coverage_map
+
+        grid = coverage_map(grid, cfg.image_res)
+    return anomaly_map(grid, shape)
 
 
 def experiment(
@@ -103,7 +112,7 @@ def experiment(
                 # Eq. 7 pools raw PATCH scores before any spatial processing.
                 scalar = image_score(grid)
                 mask = read_mask(s)
-                heatmap = anomaly_map(grid, mask.shape)
+                heatmap = prediction_map(grid, mask.shape, cfg)
                 evaluator.update(s.label, mask, heatmap, scalar)
                 name = f"predictions/{i:05}.npz"
                 # Native heatmaps are exactly reconstructable from this grid.
@@ -139,6 +148,7 @@ def experiment(
         "pca_file": pca_file,
         "predictions": predictions,
         "files": files,
+        "method": cfg.method,
     }
 
 
@@ -150,9 +160,8 @@ def verify_run(folder: Path) -> dict:
     if completed(folder, config, manifest) is None:
         raise ValueError("Run is incomplete, stale, or has altered/missing artifacts")
     # A changed interpretation of saved grids must never silently verify old runs.
-    from .config import PROTOCOL
-
-    if config.get("protocol") != PROTOCOL:
+    cfg = Config.model_validate(config["config"])
+    if config.get("protocol") != protocol_for(cfg):
         raise ValueError("Saved run uses a different protocol; keep its original evaluator")
     result = json.loads((folder / "result.json").read_text(encoding="utf-8"))
     with np.load(artifact_path(folder, result["pca_file"]), allow_pickle=False) as pca:
@@ -182,7 +191,7 @@ def verify_run(folder: Path) -> dict:
             scalar = image_score(grid)
             if scalar != prediction["image_score"] or list(mask.shape) != prediction["shape"]:
                 raise ValueError(f"Prediction metadata differs: {prediction['id']}")
-            evaluator.update(prediction["label"], mask, anomaly_map(grid, mask.shape), scalar)
+            evaluator.update(prediction["label"], mask, prediction_map(grid, mask.shape, cfg), scalar)
         metrics = evaluator.compute()
     if not valid_metrics(metrics) or any(
         not math.isclose(metrics[key], value, rel_tol=1e-12, abs_tol=1e-12)
@@ -259,15 +268,20 @@ def execute(
     def get_extractor():
         nonlocal extractor
         if extractor is None:
-            from .features.dinov2 import Dino
+            if cfg.method == "hog":
+                from .features.hog import Hog
 
-            extractor = Dino(
-                cfg.checkpoint,
-                cfg.revision,
-                cfg.layers,
-                cfg.image_res,
-                config["device"],
-            )
+                extractor = Hog(cfg.image_res)
+            else:
+                from .features.dinov2 import Dino
+
+                extractor = Dino(
+                    cfg.checkpoint,
+                    cfg.revision,
+                    cfg.layers,
+                    cfg.image_res,
+                    config["device"],
+                )
         return extractor
 
     names = (single[0],) if single else categories(cfg.dataset)
@@ -277,7 +291,7 @@ def execute(
         totals = check_counts(cfg.dataset, all_samples)
         if not totals["matches"]:
             raise ValueError(f"Dataset totals differ from benchmark: {totals}")
-    base = output / cfg.dataset
+    base = output / cfg.dataset / cfg.method
     inventory = audit(all_samples)
     rows = {}
     run_ids = {}

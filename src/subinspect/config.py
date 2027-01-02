@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 SHOTS = (1, 2, 4)
 SEEDS = (42, 43, 44, 45, 46)
@@ -20,13 +20,14 @@ class Config(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     dataset: Literal["mvtec", "mpdd"]
+    method: Literal["dinov2", "hog"] = "dinov2"
     checkpoint: Literal["facebook/dinov2-with-registers-giant"] = (
         "facebook/dinov2-with-registers-giant"
     )
     revision: str = Field(
         default="8d0d49f77fb8b5dd78842496ff14afe7dd4d85cb", pattern="^[0-9a-f]{40}$"
     )
-    image_res: int = Field(default=672, ge=28, multiple_of=14)
+    image_res: int = Field(default=672, ge=28)
     layers: tuple[int, ...] = (22, 23, 24, 25, 26, 27, 28)
     aggregation: Literal["mean"] = "mean"
     batch_size: int = Field(default=1, ge=1)
@@ -49,6 +50,14 @@ class Config(BaseModel):
             )
         return tuple(layers)
 
+    @model_validator(mode="after")
+    def validate_geometry(self):
+        if self.method == "dinov2" and self.image_res % 14:
+            raise ValueError("DINOv2 image_res must be divisible by patch size 14")
+        if self.method == "hog" and (self.image_res < 32 or self.image_res % 16):
+            raise ValueError("HOG image_res must be >=32 and divisible by window stride 16")
+        return self
+
 
 def read_config(path: Path) -> Config:
     return Config.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
@@ -67,3 +76,25 @@ PROTOCOL = {
     "metrics": "raw patch image scores for AUROC/AP; raw native-resolution maps and masks for pooled pixel AUROC and exact AU-PRO@0.3 over all score events, 8-connected regions",
     "filters": [],
 }
+
+
+HOG_PROTOCOL = {
+    **{key: value for key, value in PROTOCOL.items() if key != "layer_numbering"},
+    "version": "hog-v1",
+    "input": "RGB, PIL bicubic square resize to configured image_res, values in [0,1], no transformer normalization",
+    "features": "float64 local HOG; full-image centered gradients, replicated edges; grayscale .299R+.587G+.114B; unsigned 9-bin circular linear votes, hard 8x8 cells; 32x32 windows stride16; nine 2x2-cell blocks; L2-Hys clip.2 eps1e-5; 324 dimensions, no whole-window normalization",
+    "postprocess": "uniform 32x32 window footprints at stride16, divide actual pixel coverage at input resolution; OpenCV bilinear resize to native (height,width), then scipy Gaussian sigma=4, truncate=4 (33x33), mode=reflect",
+    "image_score": "mean of raw window residuals >=99th percentile, numpy linear percentile including ties, before coverage/resize/smoothing",
+    "metrics": "raw window image scores for AUROC/AP; raw native-resolution maps and masks for pooled pixel AUROC and exact AU-PRO@0.3 over all score events, 8-connected regions",
+}
+
+
+def protocol_for(cfg: Config) -> dict:
+    """Keep each descriptor's geometry explicit in saved experiment identity."""
+    return HOG_PROTOCOL if cfg.method == "hog" else PROTOCOL
+
+
+def config_snapshot(cfg: Config) -> dict:
+    """HOG provenance contains no unused pretrained checkpoint/layer settings."""
+    exclude = {"checkpoint", "revision", "layers", "aggregation"} if cfg.method == "hog" else set()
+    return cfg.model_dump(mode="json", exclude=exclude)
